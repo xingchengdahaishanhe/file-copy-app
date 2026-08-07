@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import enum
 
 
-__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder"]
+__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder", "CopyTask", "_Signals"]
 
 
 class CopyMode(enum.Enum):
@@ -181,3 +181,52 @@ def scan_folder(src_root: str, dst_root: str, *, start_id: int = 0,
             ))
             next_id += 1
     return entries, next_id
+
+
+import time  # noqa: E402
+
+from PySide6.QtCore import QObject, QRunnable, Signal  # noqa: E402
+
+
+class _Signals(QObject):
+    """Qt signal hub shared between CopyTask workers and the GUI/engine.
+
+    Lives on the GUI thread so that connections are queued automatically
+    across thread boundaries.
+    """
+    fileProgress = Signal(int, int)        # (file_id, bytes_done_in_run)
+    fileDone = Signal(int, int)            # (file_id, took_ms)
+    fileFailed = Signal(int, str)          # (file_id, error)
+
+
+class CopyTask(QRunnable):
+    """QRunnable that copies a single file per the selected CopyMode."""
+
+    def __init__(self, entry: FileEntry, mode: CopyMode, *, signals: _Signals):
+        super().__init__()
+        self._entry = entry
+        self._mode = mode
+        self._signals = signals
+
+    def run(self) -> None:
+        start = time.monotonic()
+        try:
+            def progress(fid: int, b: int) -> None:
+                self._signals.fileProgress.emit(fid, b)
+
+            if self._mode is CopyMode.SKIP:
+                took = int((time.monotonic() - start) * 1000)
+                self._signals.fileDone.emit(self._entry.file_id, took)
+                return
+
+            try:
+                copy_one_file(self._entry, mode=self._mode,
+                              progress=progress, progress_interval=PROGRESS_INTERVAL)
+            except (OSError, IOError) as e:
+                self._signals.fileFailed.emit(self._entry.file_id, repr(e))
+                return
+
+            took = int((time.monotonic() - start) * 1000)
+            self._signals.fileDone.emit(self._entry.file_id, took)
+        except Exception as e:  # pragma: no cover - ultimate safety net
+            self._signals.fileFailed.emit(self._entry.file_id, repr(e))
