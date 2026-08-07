@@ -96,13 +96,10 @@ def copy_one_file(
     if mode is CopyMode.SKIP:
         return 0
 
-    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-
     if mode is CopyMode.OVERWRITE:
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
         src_f = open(src, "rb")
         dst_f = open(dst, "wb")
-        verified = 0
     elif mode is CopyMode.APPEND:
         src_f = open(src, "rb")
         # Determine the longest prefix that is already correct on disk so a
