@@ -7,7 +7,7 @@ import time
 import pytest
 
 from copyapp import (
-    CopyEngine, FileEntry, ScanWorker, _Signals,
+    CopyEngine, FileEntry, _Signals,
 )
 
 

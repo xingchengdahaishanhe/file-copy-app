@@ -20,9 +20,9 @@ pip install -r requirements.txt
 ## Run
 
 ```bash
-python copyapp.py                       # GUI
-python copyapp.py --src ./a --dst ./b   # pre-fills GUI
-python copyapp.py --src ./a --dst ./b --workers 8 --src ./a --dst ./b
+python copyapp.py                                  # launch GUI
+python copyapp.py --src ./a --dst ./b             # pre-fill GUI
+python copyapp.py --src ./a --dst ./b --workers 8 # batch mode: copy and exit
 ```
 
 ## Test

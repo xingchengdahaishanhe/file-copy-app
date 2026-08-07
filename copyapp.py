@@ -45,7 +45,7 @@ def decide_copy_mode(
         return CopyMode.OVERWRITE
     if dst_size is None or dst_mtime is None:
         raise TypeError("dst_size and dst_mtime are required when dst_exists=True")
-    if not ignore_mtime and dst_mtime is not None and src_mtime > dst_mtime:
+    if not ignore_mtime and src_mtime > dst_mtime:
         return CopyMode.OVERWRITE
     if dst_size == src_size:
         return CopyMode.SKIP
@@ -98,55 +98,65 @@ def copy_one_file(
 
     if mode is CopyMode.OVERWRITE:
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        src_f = open(src, "rb")
-        dst_f = open(dst, "wb")
+        _open_src = lambda: open(src, "rb")
+        _open_dst = lambda: open(dst, "wb")
+        start_offset = 0
     elif mode is CopyMode.APPEND:
-        src_f = open(src, "rb")
+        _open_src = lambda: open(src, "rb")
+        _open_dst = lambda: open(dst, "r+b")
         # Determine the longest prefix that is already correct on disk so a
         # zero-padded or otherwise-corrupted dst is fixed without re-copying
         # the verified prefix.
-        verified = 0
+        start_offset = 0
         if os.path.exists(dst):
             verify_block = 64 * 1024
-            with open(dst, "rb") as df:
+            with _open_src() as sf, open(dst, "rb") as df:
                 while True:
-                    src_chunk = src_f.read(verify_block)
+                    src_chunk = sf.read(verify_block)
                     if not src_chunk:
                         break
                     dst_chunk = df.read(verify_block)
                     if src_chunk != dst_chunk:
                         break
-                    verified += len(src_chunk)
+                    start_offset += len(src_chunk)
                     if len(src_chunk) < verify_block:
                         break
         src_size = os.path.getsize(src)
-        if verified >= src_size:
-            src_f.close()
+        if start_offset >= src_size:
+            # dst already covers src; truncate any trailing garbage and return.
             with open(dst, "r+b") as df:
                 df.truncate(src_size)
             progress(entry.file_id, 0)
             return 0
-        dst_f = open(dst, "r+b")
-        src_f.seek(verified)
-        dst_f.seek(verified)
     else:  # pragma: no cover
         raise ValueError(f"unexpected mode: {mode}")
 
-    bytes_done = 0
-    last_emit = 0
+    src_f = _open_src()
     try:
-        while True:
-            chunk = src_f.read(chunk_size)
-            if not chunk:
-                break
-            dst_f.write(chunk)
-            bytes_done += len(chunk)
-            if bytes_done - last_emit >= progress_interval:
-                progress(entry.file_id, bytes_done)
-                last_emit = bytes_done
+        dst_f = _open_dst()
+    except BaseException:
+        src_f.close()
+        raise
+    try:
+        if start_offset:
+            src_f.seek(start_offset)
+            dst_f.seek(start_offset)
+        bytes_done = 0
+        last_emit = 0
+        try:
+            while True:
+                chunk = src_f.read(chunk_size)
+                if not chunk:
+                    break
+                dst_f.write(chunk)
+                bytes_done += len(chunk)
+                if bytes_done - last_emit >= progress_interval:
+                    progress(entry.file_id, bytes_done)
+                    last_emit = bytes_done
+        finally:
+            dst_f.close()
     finally:
         src_f.close()
-        dst_f.close()
 
     progress(entry.file_id, bytes_done)
     return bytes_done
@@ -361,11 +371,7 @@ class CopyEngine(QObject):
             self._pool.start(task)
 
     def _on_done(self, file_id: int, took_ms: int) -> None:
-        if file_id in self._in_flight:
-            entry = self._in_flight.get(file_id)
-        else:
-            entry = None
-
+        entry = self._in_flight.get(file_id)
         if entry is None:
             return
 
@@ -401,12 +407,6 @@ class CopyEngine(QObject):
         self._in_flight.pop(file_id, None)
         self._status[file_id] = "failed"
         self._maybe_schedule_more()
-
-
-# Placeholder; UI performs a direct scan on the GUI thread for v1.
-class ScanWorker:  # pragma: no cover - placeholder
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError("Scanner runs inline in v1; see MainWindow._scan().")
 
 
 from PySide6.QtWidgets import (  # noqa: E402
