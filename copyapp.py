@@ -259,6 +259,7 @@ class CopyEngine(QObject):
         self._peak_active = 0
         self._ignore_mtime = False
         self._verify_after_copy = False
+        self._verify_retries: dict[int, int] = {}
         self._dispatched_modes: dict[int, CopyMode] = {}
         signals.fileDone.connect(self._on_done, Qt.DirectConnection)
         signals.fileFailed.connect(self._on_failed, Qt.DirectConnection)
@@ -354,7 +355,8 @@ class CopyEngine(QObject):
             mode = self._dispatched_modes.pop(entry.file_id)
             self._in_flight[entry.file_id] = entry
             self._peak_active = max(self._peak_active, len(self._in_flight))
-            self._status[entry.file_id] = "copying"
+            if self._status.get(entry.file_id) != "verifying":
+                self._status[entry.file_id] = "copying"
             task = CopyTask(entry, mode, signals=self._signals)
             self._pool.start(task)
 
@@ -370,10 +372,12 @@ class CopyEngine(QObject):
         if self._verify_after_copy:
             try:
                 if compute_hash(entry.src_path) != compute_hash(entry.dst_path):
-                    if self._status.get(file_id) == "verifying":
-                        # Already retried, give up.
+                    self._verify_retries[file_id] = self._verify_retries.get(file_id, 0) + 1
+                    if self._verify_retries[file_id] > 1:
+                        # Already retried once; give up.
                         self._status[file_id] = "failed"
                         self._in_flight.pop(file_id, None)
+                        self._verify_retries.pop(file_id, None)
                         self._maybe_schedule_more()
                         return
                     self._status[file_id] = "verifying"
@@ -385,10 +389,12 @@ class CopyEngine(QObject):
             except (OSError, IOError):
                 self._status[file_id] = "failed"
                 self._in_flight.pop(file_id, None)
+                self._verify_retries.pop(file_id, None)
                 self._maybe_schedule_more()
                 return
         self._in_flight.pop(file_id, None)
         self._status[file_id] = "done"
+        self._verify_retries.pop(file_id, None)
         self._maybe_schedule_more()
 
     def _on_failed(self, file_id: int, error: str) -> None:
