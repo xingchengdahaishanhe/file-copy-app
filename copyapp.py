@@ -596,3 +596,36 @@ def _human_size(n: int) -> str:
             return f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} PB"
+
+
+import argparse  # noqa: E402
+import sys  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fast batch file copier")
+    parser.add_argument("--src", help="Source folder")
+    parser.add_argument("--dst", help="Destination folder")
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args(argv)
+
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
+
+    win = MainWindow()
+    if args.src:
+        win.set_src(args.src)
+    if args.dst:
+        win.set_dst(args.dst)
+    win.set_concurrency(args.workers)
+    if args.src and args.dst:
+        win.start()
+        # Run until done if invoked non-interactively for batch use.
+        win.wait_until_done(timeout=24 * 60 * 60 * 1000)
+        win.shutdown_and_close()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
