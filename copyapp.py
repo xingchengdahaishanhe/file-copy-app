@@ -359,24 +359,35 @@ class CopyEngine(QObject):
             self._pool.start(task)
 
     def _on_done(self, file_id: int, took_ms: int) -> None:
-        entry = self._in_flight.pop(file_id, None)
+        if file_id in self._in_flight:
+            entry = self._in_flight.get(file_id)
+        else:
+            entry = None
+
         if entry is None:
             return
+
         if self._verify_after_copy:
             try:
                 if compute_hash(entry.src_path) != compute_hash(entry.dst_path):
+                    if self._status.get(file_id) == "verifying":
+                        # Already retried, give up.
+                        self._status[file_id] = "failed"
+                        self._in_flight.pop(file_id, None)
+                        self._maybe_schedule_more()
+                        return
                     self._status[file_id] = "verifying"
-                    # Re-queue with OVERWRITE.
+                    # Re-queue with OVERWRITE so the re-copy actually writes.
                     self._dispatched_modes[file_id] = CopyMode.OVERWRITE
-                    self._pending.append(entry)
-                    self._in_flight[file_id] = entry
-                    self._pool.start(CopyTask(entry, CopyMode.OVERWRITE, signals=self._signals))
+                    self._pending.insert(0, entry)
                     self._maybe_schedule_more()
                     return
             except (OSError, IOError):
                 self._status[file_id] = "failed"
+                self._in_flight.pop(file_id, None)
                 self._maybe_schedule_more()
                 return
+        self._in_flight.pop(file_id, None)
         self._status[file_id] = "done"
         self._maybe_schedule_more()
 
