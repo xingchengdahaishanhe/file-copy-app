@@ -18,5 +18,4 @@ def tmp_src(tmp_path: Path) -> Path:
 @pytest.fixture
 def tmp_dst(tmp_path: Path) -> Path:
     dst = tmp_path / "dst"
-    dst.mkdir()
     return dst
