@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import enum
 
 
-__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file"]
+__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder"]
 
 
 class CopyMode(enum.Enum):
@@ -150,3 +150,34 @@ def copy_one_file(
 
     progress(entry.file_id, bytes_done)
     return bytes_done
+
+
+def scan_folder(src_root: str, dst_root: str, *, start_id: int = 0,
+                follow_symlinks: bool = False) -> tuple[list[FileEntry], int]:
+    """Walk `src_root`, returning (entries, next_id).
+
+    Each entry's dst_path mirrors the relative path under `dst_root`.
+    Symlinks are skipped (they would be ambiguous on cross-platform copies).
+    """
+    entries: list[FileEntry] = []
+    next_id = start_id
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=follow_symlinks):
+        # Filter symlinked dirs from dirnames so walk doesn't follow them.
+        dirnames[:] = [d for d in dirnames
+                       if not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            src = os.path.join(dirpath, name)
+            if os.path.islink(src):
+                continue
+            st = os.stat(src)
+            rel = os.path.relpath(src, src_root)
+            dst = os.path.join(dst_root, rel)
+            entries.append(FileEntry(
+                src_path=src,
+                dst_path=dst,
+                size=st.st_size,
+                mtime=st.st_mtime,
+                file_id=next_id,
+            ))
+            next_id += 1
+    return entries, next_id
