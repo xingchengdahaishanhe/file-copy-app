@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import enum
 
 
-__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder", "CopyTask", "_Signals", "CopyEngine"]
+__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder", "CopyTask", "_Signals", "CopyEngine", "MainWindow"]
 
 
 class CopyMode(enum.Enum):
@@ -407,3 +407,192 @@ class CopyEngine(QObject):
 class ScanWorker:  # pragma: no cover - placeholder
     def __init__(self, *args, **kwargs):
         raise NotImplementedError("Scanner runs inline in v1; see MainWindow._scan().")
+
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton,
+    QSpinBox, QCheckBox, QProgressBar, QTableWidget, QTableWidgetItem,
+    QHeaderView, QPlainTextEdit, QFileDialog, QMessageBox,
+)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Fast File Copy")
+
+        self._signals = _Signals()
+        self._engine: CopyEngine | None = None
+        self._entries_by_row: dict[int, FileEntry] = {}
+
+        # Widgets
+        self.src_edit = QLineEdit(); self.src_edit.setPlaceholderText("Source folder")
+        self.dst_edit = QLineEdit(); self.dst_edit.setPlaceholderText("Destination folder")
+        self.src_btn = QPushButton("Browse…")
+        self.dst_btn = QPushButton("Browse…")
+        self.workers = QSpinBox(); self.workers.setRange(1, 32)
+        self.workers.setValue(4)
+        self.ignore_mtime = QCheckBox("Ignore mtime (size-only resume)")
+        self.verify_cb = QCheckBox("Verify after copy (SHA-256)")
+        self.start_btn = QPushButton("Start")
+        self.pause_btn = QPushButton("Pause"); self.pause_btn.setEnabled(False)
+        self.resume_btn = QPushButton("Resume"); self.resume_btn.setEnabled(False)
+
+        self.overall = QProgressBar()
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["File", "Size", "Status", "Progress", "Speed"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.log = QPlainTextEdit(); self.log.setReadOnly(True)
+
+        # Layout
+        root = QWidget(); self.setCentralWidget(root)
+        v = QVBoxLayout(root)
+
+        row1 = QHBoxLayout(); row1.addWidget(self.src_edit); row1.addWidget(self.src_btn)
+        row2 = QHBoxLayout(); row2.addWidget(self.dst_edit); row2.addWidget(self.dst_btn)
+        row3 = QHBoxLayout(); row3.addWidget(self.workers); row3.addWidget(self.ignore_mtime)
+        row3.addWidget(self.verify_cb)
+        v.addLayout(row1); v.addLayout(row2); v.addLayout(row3)
+
+        v.addWidget(self.overall)
+        v.addWidget(self.table)
+
+        actions = QHBoxLayout()
+        actions.addWidget(self.start_btn); actions.addWidget(self.pause_btn)
+        actions.addWidget(self.resume_btn)
+        v.addLayout(actions)
+
+        v.addWidget(self.log)
+
+        # Wire
+        self.src_btn.clicked.connect(self._pick_src)
+        self.dst_btn.clicked.connect(self._pick_dst)
+        self.start_btn.clicked.connect(self.start)
+        self.pause_btn.clicked.connect(self._on_pause)
+        self.resume_btn.clicked.connect(self._on_resume)
+
+        self._signals.fileProgress.connect(self._on_progress)
+        self._signals.fileDone.connect(self._on_done)
+        self._signals.fileFailed.connect(self._on_failed)
+
+    # Public API used by tests
+    def set_src(self, path: str) -> None: self.src_edit.setText(path)
+    def set_dst(self, path: str) -> None: self.dst_edit.setText(path)
+    def set_concurrency(self, n: int) -> None: self.workers.setValue(n)
+    def engine(self) -> CopyEngine: return self._engine  # type: ignore[return-value]
+
+    def wait_until_done(self, *, timeout: int = 30_000) -> bool:
+        if not self._engine:
+            return False
+        return self._engine.wait_for_idle(timeout=timeout)
+
+    def shutdown_and_close(self) -> None:
+        if self._engine:
+            self._engine.shutdown(wait=True)
+        self.close()
+
+    # Slots
+    def _pick_src(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Source folder")
+        if d: self.src_edit.setText(d)
+
+    def _pick_dst(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Destination folder")
+        if d: self.dst_edit.setText(d)
+
+    def start(self) -> None:
+        src = self.src_edit.text().strip()
+        dst = self.dst_edit.text().strip()
+        if not src or not dst:
+            QMessageBox.warning(self, "Missing", "Please pick source and destination.")
+            return
+        os.makedirs(dst, exist_ok=True)
+        # Inline scan on GUI thread (designed for v1; see spec §10 risks)
+        entries, _ = scan_folder(src, dst, start_id=0)
+        self._entries_by_row = {i: e for i, e in enumerate(entries)}
+        for e in entries:
+            self._append_row(e)
+        if not entries:
+            QMessageBox.information(self, "Empty", "Source contained no files.")
+            return
+        self.overall.setMaximum(sum(e.size for e in entries))
+        self.overall.setValue(0)
+
+        self._engine = CopyEngine(dst_root=dst, signals=self._signals)
+        self._engine.set_concurrency(self.workers.value())
+        self._engine.set_ignore_mtime(self.ignore_mtime.isChecked())
+        self._engine.set_verify_after_copy(self.verify_cb.isChecked())
+        self._engine.submit(entries)
+        self._engine.start()
+
+        self.start_btn.setEnabled(False)
+        self.pause_btn.setEnabled(True)
+        self._log(f"Started: {len(entries)} files, {self.workers.value()} workers.")
+
+    def _on_pause(self) -> None:
+        if self._engine:
+            self._engine.pause()
+            self.pause_btn.setEnabled(False); self.resume_btn.setEnabled(True)
+            self._log("Paused.")
+
+    def _on_resume(self) -> None:
+        if self._engine:
+            self._engine.resume()
+            self.pause_btn.setEnabled(True); self.resume_btn.setEnabled(False)
+            self._log("Resumed.")
+
+    def _append_row(self, e: FileEntry) -> None:
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.table.setItem(row, 0, QTableWidgetItem(os.path.basename(e.src_path)))
+        self.table.setItem(row, 1, QTableWidgetItem(_human_size(e.size)))
+        self.table.setItem(row, 2, QTableWidgetItem("pending"))
+        bar = QProgressBar(); bar.setMaximum(e.size if e.size > 0 else 1); bar.setValue(0)
+        self.table.setCellWidget(row, 3, bar)
+        self.table.setItem(row, 4, QTableWidgetItem(""))
+
+    def _on_progress(self, file_id: int, b: int) -> None:
+        row = file_id  # entries were assigned file_id == row, monotonically
+        if row >= self.table.rowCount():
+            return
+        bar = self.table.cellWidget(row, 3)
+        if bar:
+            bar.setValue(b)
+
+    def _on_done(self, file_id: int, took_ms: int) -> None:
+        row = file_id
+        if row >= self.table.rowCount():
+            return
+        self.table.item(row, 2).setText("done")
+        bar = self.table.cellWidget(row, 3)
+        if bar:
+            bar.setValue(bar.maximum())
+        # Increment overall progress by the file's planned size.
+        entry = self._entries_by_row.get(row)
+        if entry is not None:
+            new_val = self.overall.value() + entry.size
+            self.overall.setValue(min(new_val, self.overall.maximum()))
+        speed = ""
+        if entry is not None and took_ms > 0:
+            mb_s = entry.size / (took_ms / 1000) / (1024 * 1024)
+            speed = f"{mb_s:.1f} MB/s"
+        self.table.item(row, 4).setText(speed)
+
+    def _on_failed(self, file_id: int, err: str) -> None:
+        row = file_id
+        if row >= self.table.rowCount():
+            return
+        self.table.item(row, 2).setText("failed")
+        self.table.item(row, 2).setForeground(Qt.red)
+        self._log(f"FAILED {file_id}: {err}")
+
+    def _log(self, msg: str) -> None:
+        self.log.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+
+def _human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PB"
