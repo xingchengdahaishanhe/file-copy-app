@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import enum
 
 
-__all__ = ["CopyMode", "FileEntry", "decide_copy_mode"]
+__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash"]
 
 
 class CopyMode(enum.Enum):
@@ -52,3 +52,18 @@ def decide_copy_mode(
     if dst_size < src_size:
         return CopyMode.APPEND
     return CopyMode.OVERWRITE
+
+
+import hashlib
+
+
+def compute_hash(path: str, chunk_size: int = 1024 * 1024) -> str:
+    """Return the SHA-256 hex digest of a file, streaming in `chunk_size` blocks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
