@@ -17,5 +17,9 @@ def tmp_src(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def tmp_dst(tmp_path: Path) -> Path:
+    """Return a destination path; does NOT auto-create the directory.
+
+    Tests that exercise the "no destination yet" code path rely on this.
+    """
     dst = tmp_path / "dst"
     return dst
