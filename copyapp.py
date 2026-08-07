@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import enum
 
 
-__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder", "CopyTask", "_Signals"]
+__all__ = ["CopyMode", "FileEntry", "decide_copy_mode", "compute_hash", "copy_one_file", "scan_folder", "CopyTask", "_Signals", "CopyEngine"]
 
 
 class CopyMode(enum.Enum):
@@ -185,7 +185,7 @@ def scan_folder(src_root: str, dst_root: str, *, start_id: int = 0,
 
 import time  # noqa: E402
 
-from PySide6.QtCore import QObject, QRunnable, Signal  # noqa: E402
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal  # noqa: E402
 
 
 class _Signals(QObject):
@@ -230,3 +230,163 @@ class CopyTask(QRunnable):
             self._signals.fileDone.emit(self._entry.file_id, took)
         except Exception as e:  # pragma: no cover - ultimate safety net
             self._signals.fileFailed.emit(self._entry.file_id, repr(e))
+
+
+class CopyEngine(QObject):
+    """Schedules copy tasks for a batch of FileEntry objects.
+
+    Public surface used by GUI and tests:
+      - submit(entries)  → enqueue
+      - start()          → begin scheduling
+      - pause() / resume()
+      - set_concurrency(n)
+      - shutdown(wait=True)
+      - wait_for_idle(timeout_ms) → re-entrancy-free polling helper for tests
+      - active_count(), in_flight_ids(), peak_active(), status_by_file_id()
+    """
+
+    def __init__(self, dst_root: str, *, signals: _Signals):
+        super().__init__()
+        self._dst_root = dst_root
+        self._signals = signals
+        self._pool = QThreadPool.globalInstance()
+        self._pending: list[FileEntry] = []
+        self._in_flight: dict[int, FileEntry] = {}
+        self._status: dict[int, str] = {}
+        self._paused = False
+        self._stopped = False
+        self._concurrency = max(1, self._pool.maxThreadCount())
+        self._peak_active = 0
+        self._ignore_mtime = False
+        self._verify_after_copy = False
+        self._dispatched_modes: dict[int, CopyMode] = {}
+        signals.fileDone.connect(self._on_done, Qt.DirectConnection)
+        signals.fileFailed.connect(self._on_failed, Qt.DirectConnection)
+
+    # ----- configuration -----
+
+    def set_concurrency(self, n: int) -> None:
+        self._concurrency = max(1, n)
+        self._pool.setMaxThreadCount(self._concurrency)
+        self._maybe_schedule_more()
+
+    def set_ignore_mtime(self, on: bool) -> None:
+        self._ignore_mtime = on
+
+    def set_verify_after_copy(self, on: bool) -> None:
+        self._verify_after_copy = on
+
+    # ----- lifecycle -----
+
+    def submit(self, entries: list[FileEntry]) -> None:
+        for e in entries:
+            self._pending.append(e)
+            self._status[e.file_id] = "pending"
+
+    def start(self) -> None:
+        self._stopped = False
+        self._schedule_initial()
+
+    def pause(self) -> None:
+        self._paused = True
+
+    def resume(self) -> None:
+        self._paused = False
+        self._maybe_schedule_more()
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        self._stopped = True
+        self._pool.waitForDone(60_000 if wait else 0)
+
+    def wait_for_idle(self, *, timeout: int = 30_000) -> bool:
+        deadline = time.monotonic() + timeout / 1000
+        while time.monotonic() < deadline:
+            if not self._pending and not self._in_flight:
+                return True
+            time.sleep(0.05)
+        return False
+
+    # ----- introspection -----
+
+    def active_count(self) -> int:
+        return len(self._in_flight)
+
+    def in_flight_ids(self) -> list[int]:
+        return list(self._in_flight.keys())
+
+    def peak_active(self) -> int:
+        return self._peak_active
+
+    def status_by_file_id(self) -> dict[int, str]:
+        return dict(self._status)
+
+    # ----- internals -----
+
+    def _schedule_initial(self) -> None:
+        # Determine copy modes for each entry up-front (cheap, no IO for sizes).
+        self._dispatched_modes = {}
+        new_pending: list[FileEntry] = []
+        for entry in self._pending:
+            mode = self._classify(entry)
+            self._dispatched_modes[entry.file_id] = mode
+            new_pending.append(entry)
+        self._pending = new_pending
+        self._maybe_schedule_more()
+
+    def _classify(self, entry: FileEntry) -> CopyMode:
+        src_exists = True
+        src_size = os.path.getsize(entry.src_path)
+        src_mtime = os.path.getmtime(entry.src_path)
+        dst_exists = os.path.exists(entry.dst_path)
+        dst_size = os.path.getsize(entry.dst_path) if dst_exists else None
+        dst_mtime = os.path.getmtime(entry.dst_path) if dst_exists else None
+        return decide_copy_mode(
+            src_exists=src_exists, src_size=src_size, src_mtime=src_mtime,
+            dst_exists=dst_exists, dst_size=dst_size, dst_mtime=dst_mtime,
+            ignore_mtime=self._ignore_mtime,
+        )
+
+    def _maybe_schedule_more(self) -> None:
+        if self._stopped or self._paused:
+            return
+        while len(self._in_flight) < self._concurrency and self._pending:
+            entry = self._pending.pop(0)
+            mode = self._dispatched_modes.pop(entry.file_id)
+            self._in_flight[entry.file_id] = entry
+            self._peak_active = max(self._peak_active, len(self._in_flight))
+            self._status[entry.file_id] = "copying"
+            task = CopyTask(entry, mode, signals=self._signals)
+            self._pool.start(task)
+
+    def _on_done(self, file_id: int, took_ms: int) -> None:
+        entry = self._in_flight.pop(file_id, None)
+        if entry is None:
+            return
+        if self._verify_after_copy:
+            try:
+                if compute_hash(entry.src_path) != compute_hash(entry.dst_path):
+                    self._status[file_id] = "verifying"
+                    # Re-queue with OVERWRITE.
+                    self._dispatched_modes[file_id] = CopyMode.OVERWRITE
+                    self._pending.append(entry)
+                    self._in_flight[file_id] = entry
+                    self._pool.start(CopyTask(entry, CopyMode.OVERWRITE, signals=self._signals))
+                    self._maybe_schedule_more()
+                    return
+            except (OSError, IOError):
+                self._status[file_id] = "failed"
+                self._maybe_schedule_more()
+                return
+        self._status[file_id] = "done"
+        self._maybe_schedule_more()
+
+    def _on_failed(self, file_id: int, error: str) -> None:
+        self._in_flight.pop(file_id, None)
+        self._status[file_id] = "failed"
+        self._maybe_schedule_more()
+
+
+# Placeholder; UI performs a direct scan on the GUI thread for v1.
+class ScanWorker:  # pragma: no cover - placeholder
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("Scanner runs inline in v1; see MainWindow._scan().")
