@@ -1,14 +1,10 @@
 """Tests for the copy-mode decision table."""
 from __future__ import annotations
 
-import time
-
 from copyapp import CopyMode, FileEntry, decide_copy_mode
 
 
 def test_fresh_when_dst_missing():
-    src = "/tmp/a.bin"
-    dst = "/tmp/missing.bin"
     assert decide_copy_mode(src_exists=True, src_size=10, src_mtime=100.0,
                             dst_exists=False,
                             ignore_mtime=False) == CopyMode.OVERWRITE

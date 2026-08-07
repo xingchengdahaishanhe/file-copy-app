@@ -43,7 +43,8 @@ def decide_copy_mode(
         raise ValueError("source does not exist")
     if not dst_exists:
         return CopyMode.OVERWRITE
-    assert dst_size is not None
+    if dst_size is None or dst_mtime is None:
+        raise TypeError("dst_size and dst_mtime are required when dst_exists=True")
     if not ignore_mtime and dst_mtime is not None and src_mtime > dst_mtime:
         return CopyMode.OVERWRITE
     if dst_size == src_size:
