@@ -1,0 +1,78 @@
+name: Build Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  tests:
+    name: Run test suite (quality gate)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run pytest
+        run: pytest -q
+
+  build-windows:
+    name: Build copyapp.exe (Windows x64)
+    runs-on: windows-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Install build deps
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build EXE with PyInstaller
+        run: pyinstaller --onefile --windowed --name copyapp copyapp.py
+
+      - name: Smoke test (headless CLI)
+        shell: pwsh
+        run: |
+          $output = & .\dist\copyapp.exe --help 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "copyapp.exe --help exited with $LASTEXITCODE" }
+          Write-Host "Smoke OK:"
+          Write-Host $output
+
+      - name: Compute version
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v(.+)$') { $ver = $Matches[1] }
+          else { $ver = 'dev' }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Zip EXE
+        shell: pwsh
+        run: |
+          Compress-Archive -Path .\dist\copyapp.exe -DestinationPath "copyapp-${{ steps.version.outputs.version }}-windows-x64.zip" -Force
+          Get-Item "copyapp-${{ steps.version.outputs.version }}-windows-x64.zip" | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: copyapp-windows-x64
+          path: copyapp-*-windows-x64.zip
+
+      - name: Create Release (on tag only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: copyapp-*-windows-x64.zip
+          generate_release_notes: true
