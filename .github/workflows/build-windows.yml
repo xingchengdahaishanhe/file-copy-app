@@ -27,6 +27,8 @@ jobs:
     name: Build copyapp.exe (Windows x64)
     runs-on: windows-latest
     needs: tests
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
