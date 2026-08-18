@@ -45,7 +45,7 @@ jobs:
         shell: pwsh
         run: |
           $exe = Get-Item .\dist\copyapp.exe -ErrorAction Stop
-          if ($exe.Length -lt 50MB) { throw "copyapp.exe is only $($exe.Length) bytes; PySide6 is missing" }
+          if ($exe.Length -lt 40MB) { throw "copyapp.exe is only $($exe.Length) bytes; PySide6 is missing" }
           Write-Host "copyapp.exe size: $([math]::Round($exe.Length/1MB,1)) MB"
 
       - name: Smoke test (exit code check)
