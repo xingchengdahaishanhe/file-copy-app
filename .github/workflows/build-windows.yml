@@ -41,13 +41,23 @@ jobs:
       - name: Build EXE with PyInstaller
         run: pyinstaller --onefile --windowed --name copyapp copyapp.py
 
-      - name: Smoke test (headless CLI)
+      - name: Verify EXE artifact exists and is plausible
         shell: pwsh
         run: |
-          $output = & .\dist\copyapp.exe --help 2>&1
-          if ($LASTEXITCODE -ne 0) { throw "copyapp.exe --help exited with $LASTEXITCODE" }
-          Write-Host "Smoke OK:"
-          Write-Host $output
+          $exe = Get-Item .\dist\copyapp.exe -ErrorAction Stop
+          if ($exe.Length -lt 50MB) { throw "copyapp.exe is only $($exe.Length) bytes; PySide6 is missing" }
+          Write-Host "copyapp.exe size: $([math]::Round($exe.Length/1MB,1)) MB"
+
+      - name: Smoke test (exit code check)
+        shell: pwsh
+        run: |
+          # --windowed produces a GUI-subsystem EXE; PowerShell `&` returns
+          # immediately for such processes, so use Start-Process -Wait to
+          # capture the real exit code. argparse --help exits 0 before Qt
+          # widgets are constructed, so 0 proves the bundle boots & imports.
+          $p = Start-Process -FilePath .\dist\copyapp.exe -ArgumentList '--help' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "copyapp.exe --help exited with $($p.ExitCode)" }
+          Write-Host "Smoke OK: exit code $($p.ExitCode)"
 
       - name: Compute version
         id: version
